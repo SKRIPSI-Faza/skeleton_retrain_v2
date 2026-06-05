@@ -5,6 +5,8 @@ Endpoint:
   GET  /health                  Status model & device
   GET  /classes                 Daftar 24 kelas BISINDO
   GET  /model/info              Info arsitektur model
+  POST /predict                 Prediksi streaming per-frame dari kamera (Flutter)
+  POST /reset                   Reset siklus deteksi per klien
   POST /predict/landmarks       Prediksi dari data landmark (JSON)
   POST /predict/video           Prediksi dari file video (multipart)
 
@@ -12,11 +14,13 @@ Jalankan:
   uvicorn api:app --host 0.0.0.0 --port 8000 --reload
 """
 
+import base64
 import os
 import tempfile
+import threading
 import time
 from contextlib import asynccontextmanager
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import cv2
 import mediapipe as mp
@@ -33,6 +37,11 @@ CKPT_PATH   = os.path.join(SCRIPT_DIR, "best_skeleton.pth")
 NUM_FRAMES  = 16
 NUM_FEAT    = 225
 NUM_CLASSES = 24
+
+# Durasi siklus streaming (detik)
+PREPARE_SEC = 3.0
+COLLECT_SEC = 5.0
+HOLD_SEC    = 3.0
 
 CLASSES = [
     "air",        "bagaimana", "belajar",     "berangkat", "cari",
@@ -125,7 +134,7 @@ def normalize_sequence(seq: np.ndarray) -> np.ndarray:
     return seq3.reshape(T, 225).astype(np.float32)
 
 
-def sample_frames(frames: List[np.ndarray], has_hand: List[bool]) -> np.ndarray:
+def sample_frames(frames: List[np.ndarray], has_hand: List[bool]) -> Optional[np.ndarray]:
     """Ambil 16 frame dengan prioritas frame yang memiliki deteksi tangan."""
     n = len(frames)
     if n == 0:
@@ -180,6 +189,36 @@ def run_inference(seq_norm: np.ndarray, model: nn.Module, device: torch.device, 
 # ── State global (dimuat sekali saat startup) ──────────────────────────────────
 _state: dict = {}
 
+# Per-client state untuk siklus streaming
+_client_states: Dict[str, dict] = {}
+_client_lock = threading.Lock()
+
+# Thread-local Holistic — dibuat lazy saat request pertama di tiap thread.
+# Menghindari blocking di startup dan aman tanpa lock tambahan.
+_thread_local = threading.local()
+
+
+def _get_holistic() -> mp.solutions.holistic.Holistic:
+    if not hasattr(_thread_local, "holistic"):
+        _thread_local.holistic = mp.solutions.holistic.Holistic(
+            min_detection_confidence=0.3,
+            min_tracking_confidence=0.3,
+            model_complexity=1,
+            static_image_mode=True,
+        )
+    return _thread_local.holistic
+
+
+def _init_client_state() -> dict:
+    return {
+        "phase":        "prepare",
+        "phase_start":  time.time(),
+        "frames":       [],   # list of (feat_array, has_hand_bool)
+        "result_label": "",
+        "result_conf":  0.0,
+        "result_top3":  [],
+    }
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -188,7 +227,7 @@ async def lifespan(app: FastAPI):
         input_dim=NUM_FEAT, d_model=128, nhead=4,
         num_layers=3, dim_ff=512, num_classes=NUM_CLASSES, dropout=0.3,
     ).to(device)
-    state_dict = torch.load(CKPT_PATH, map_location=device)
+    state_dict = torch.load(CKPT_PATH, map_location=device, weights_only=False)
     if isinstance(state_dict, dict) and "model_state_dict" in state_dict:
         model.load_state_dict(state_dict["model_state_dict"])
     else:
@@ -199,6 +238,7 @@ async def lifespan(app: FastAPI):
     _state["device"] = device
     _state["loaded"] = True
     print(f"[API] Model dimuat — device: {device}")
+    print("[API] Server siap. MediaPipe akan dimuat saat request pertama.")
     yield
     _state.clear()
 
@@ -342,6 +382,187 @@ def predict_landmarks(req: LandmarkRequest):
     )
 
 
+class FrameRequest(BaseModel):
+    frame:     str = Field(..., description="Frame kamera dalam format base64 JPEG.")
+    client_id: str = Field("default", description="ID unik klien (satu sesi kamera).")
+
+
+class ResetRequest(BaseModel):
+    client_id: str = Field("default", description="ID unik klien yang akan direset.")
+
+
+@app.post("/predict", tags=["Streaming"])
+def predict_frame(req: FrameRequest):
+    """
+    Terima satu frame JPEG dari kamera, jalankan MediaPipe + inferensi, dan kelola
+    siklus **prepare → collect → hold** per klien.
+
+    Response JSON:
+    - `phase`: ``"prepare"`` | ``"collect"`` | ``"hold"`` | ``"error"``
+    - `remaining`: detik tersisa di fase ini
+    - `phase_duration`: durasi total fase (detik)
+    - `label`: hasil prediksi (hanya terisi saat ``hold``)
+    - `confidence`: persentase kepercayaan 0–100
+    - `top3`: daftar ``[label, confidence]`` top-3
+    - `pose_ok`: pose tubuh terdeteksi
+    - `hands`: jumlah tangan terdeteksi (0–2)
+    - `frames`: jumlah frame terkumpul pada fase collect
+    - `hand_frames`: jumlah frame yang mengandung tangan
+    """
+    model  = _state["model"]
+    device = _state["device"]
+
+    with _client_lock:
+        if req.client_id not in _client_states:
+            _client_states[req.client_id] = _init_client_state()
+        state = _client_states[req.client_id]
+
+    now     = time.time()
+    elapsed = now - state["phase_start"]
+    phase   = state["phase"]
+
+    # ── Decode frame & MediaPipe ──────────────────────────────────────────
+    try:
+        img_bytes = base64.b64decode(req.frame)
+        nparr     = np.frombuffer(img_bytes, np.uint8)
+        frame_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if frame_bgr is None:
+            raise ValueError("Decode gagal")
+        img_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        img_rgb.flags.writeable = False
+        results = _get_holistic().process(img_rgb)
+    except Exception:
+        return {
+            "phase": "error", "remaining": 0.0, "phase_duration": 5.0,
+            "label": "Frame Error", "confidence": 0.0, "top3": [],
+            "pose_ok": False, "hands": 0, "frames": 0, "hand_frames": 0,
+        }
+
+    pose_ok  = results.pose_landmarks is not None
+    has_hand = (results.left_hand_landmarks is not None or
+                results.right_hand_landmarks is not None)
+    hands    = ((1 if results.left_hand_landmarks  else 0) +
+                (1 if results.right_hand_landmarks else 0))
+
+    frame_size = len(req.frame)
+    print(
+        f"[FRAME] client={req.client_id} | phase={phase} | elapsed={elapsed:.2f}s"
+        f" | frame_b64={frame_size}chars | pose={pose_ok} | hands={hands}"
+        f" | buf={len(state['frames'])} frames"
+    )
+
+    # ── Fase PREPARE (hitung mundur sebelum rekam) ────────────────────────
+    if phase == "prepare":
+        remaining = max(0.0, PREPARE_SEC - elapsed)
+        if elapsed >= PREPARE_SEC:
+            state["phase"]       = "collect"
+            state["phase_start"] = now
+            state["frames"]      = []
+            phase   = "collect"
+            elapsed = 0.0
+        else:
+            return {
+                "phase": "prepare", "remaining": round(remaining, 2),
+                "phase_duration": PREPARE_SEC, "label": "",
+                "confidence": 0.0, "top3": [],
+                "pose_ok": pose_ok, "hands": hands, "frames": 0, "hand_frames": 0,
+            }
+
+    # ── Fase COLLECT (kumpulkan landmark) ────────────────────────────────
+    if phase == "collect":
+        feat = extract_features_from_results(results)
+        if feat is not None:
+            state["frames"].append((feat, has_hand))
+
+        n_total   = len(state["frames"])
+        n_hand    = sum(1 for _, h in state["frames"] if h)
+        remaining = max(0.0, COLLECT_SEC - elapsed)
+
+        if elapsed >= COLLECT_SEC:
+            # ── Jalankan prediksi ──────────────────────────────────────
+            frames_list = state["frames"]
+            if frames_list:
+                feats      = [f for f, _ in frames_list]
+                hand_flags = [h for _, h in frames_list]
+                seq        = sample_frames(feats, hand_flags)
+            else:
+                seq = None
+
+            if seq is not None:
+                seq_norm     = normalize_sequence(seq)
+                predictions  = run_inference(seq_norm, model, device, top_k=3)
+                result_label = predictions[0][0]
+                result_conf  = predictions[0][1]
+                result_top3  = [[lbl, round(cf * 100, 1)] for lbl, cf in predictions]
+            else:
+                result_label = "Tidak terdeteksi"
+                result_conf  = 0.0
+                result_top3  = []
+
+            state["result_label"] = result_label
+            state["result_conf"]  = result_conf
+            state["result_top3"]  = result_top3
+            state["phase"]        = "hold"
+            state["phase_start"]  = now
+            state["frames"]       = []
+
+            return {
+                "phase": "hold", "remaining": round(HOLD_SEC, 2),
+                "phase_duration": HOLD_SEC,
+                "label": result_label,
+                "confidence": round(result_conf * 100, 1),
+                "top3": result_top3,
+                "pose_ok": pose_ok, "hands": hands,
+                "frames": n_total, "hand_frames": n_hand,
+            }
+
+        return {
+            "phase": "collect", "remaining": round(remaining, 2),
+            "phase_duration": COLLECT_SEC, "label": "",
+            "confidence": 0.0, "top3": [],
+            "pose_ok": pose_ok, "hands": hands,
+            "frames": n_total, "hand_frames": n_hand,
+        }
+
+    # ── Fase HOLD (tampilkan hasil) ───────────────────────────────────────
+    if phase == "hold":
+        remaining = max(0.0, HOLD_SEC - elapsed)
+        if elapsed >= HOLD_SEC:
+            state["phase"]       = "prepare"
+            state["phase_start"] = now
+            state["frames"]      = []
+            return {
+                "phase": "prepare", "remaining": round(PREPARE_SEC, 2),
+                "phase_duration": PREPARE_SEC, "label": "",
+                "confidence": 0.0, "top3": [],
+                "pose_ok": pose_ok, "hands": hands, "frames": 0, "hand_frames": 0,
+            }
+
+        return {
+            "phase": "hold", "remaining": round(remaining, 2),
+            "phase_duration": HOLD_SEC,
+            "label": state["result_label"],
+            "confidence": round(state["result_conf"] * 100, 1),
+            "top3": state["result_top3"],
+            "pose_ok": pose_ok, "hands": hands, "frames": 0, "hand_frames": 0,
+        }
+
+    # Fallback — tidak seharusnya terjadi
+    return {
+        "phase": "error", "remaining": 0.0, "phase_duration": 5.0,
+        "label": "State Error", "confidence": 0.0, "top3": [],
+        "pose_ok": False, "hands": 0, "frames": 0, "hand_frames": 0,
+    }
+
+
+@app.post("/reset", tags=["Streaming"])
+def reset_cycle(req: ResetRequest):
+    """Reset siklus deteksi ke fase prepare untuk klien tertentu."""
+    with _client_lock:
+        _client_states[req.client_id] = _init_client_state()
+    return {"status": "ok", "client_id": req.client_id}
+
+
 @app.post("/predict/video", response_model=PredictResponse, tags=["Prediksi"])
 async def predict_video(
     file: UploadFile = File(..., description="File video (mp4, avi, mov, mkv)"),
@@ -375,40 +596,39 @@ async def predict_video(
         tmp.write(await file.read())
         tmp_path = tmp.name
 
+    raw_frames: List[np.ndarray] = []
+    hand_flags: List[bool]       = []
+
     try:
         cap = cv2.VideoCapture(tmp_path)
         if not cap.isOpened():
             raise HTTPException(status_code=422, detail="Tidak dapat membuka file video.")
 
-        mp_holistic = mp.solutions.holistic
-        holistic = mp_holistic.Holistic(
+        holistic = mp.solutions.holistic.Holistic(
             min_detection_confidence=0.3,
             min_tracking_confidence=0.3,
             model_complexity=1,
             static_image_mode=False,
         )
-
-        raw_frames: List[np.ndarray] = []
-        hand_flags: List[bool]       = []
-
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            img_rgb.flags.writeable = False
-            results = holistic.process(img_rgb)
-            feat = extract_features_from_results(results)
-            if feat is not None:
-                has_hand = (
-                    results.left_hand_landmarks is not None
-                    or results.right_hand_landmarks is not None
-                )
-                raw_frames.append(feat)
-                hand_flags.append(has_hand)
-
-        cap.release()
-        holistic.close()
+        try:
+            while True:
+                ret, vid_frame = cap.read()
+                if not ret:
+                    break
+                img_rgb = cv2.cvtColor(vid_frame, cv2.COLOR_BGR2RGB)
+                img_rgb.flags.writeable = False
+                results = holistic.process(img_rgb)
+                feat = extract_features_from_results(results)
+                if feat is not None:
+                    has_hand_flag = (
+                        results.left_hand_landmarks is not None
+                        or results.right_hand_landmarks is not None
+                    )
+                    raw_frames.append(feat)
+                    hand_flags.append(has_hand_flag)
+        finally:
+            cap.release()
+            holistic.close()
 
         if len(raw_frames) == 0:
             raise HTTPException(
@@ -435,3 +655,8 @@ async def predict_video(
         top_k=[Prediction(label=l, confidence=round(c, 4)) for l, c in predictions],
         inference_time_ms=round(elapsed_ms, 2),
     )
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("api:app", host="0.0.0.0", port=8000, reload=False)
